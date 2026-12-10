@@ -1,52 +1,69 @@
 #!/bin/bash
 
-# Use this script to schedule a script to run with multiple inputs
-# E.g.:
-# bash schedule-array.sh myscript.sh arg1 arg2 -- v1 v2 v3 v4
-# Where myscript.sh arg1 arg2 is a command that will be scheduled to
-# run first with v1, then with v2, etc.
-
 n_args=$(echo $@ | wc -w)
 if [[ $n_args -eq 0 ]]; then
     echo "Schedule an array job as follows:"
-    echo "  bash schedule-array.sh [--max <n>] script.sh arg1 arg2 -- e1 e2 e3"
+    echo "  bash schedule-array.sh [--max=<n>] [sbatch args] -- script.sh arg1 arg2 -- e1 e2 e3"
     echo "This will cause the following commands to be scheduled in a slurm job array:"
     echo "  bash script.sh arg1 arg2 e1"
     echo "  bash script.sh arg1 arg2 e2"
     echo "  bash script.sh arg1 arg2 e3"
-    echo "With a maximum of <n> (default 8) jobs running simultaneously (one on each CPU)"
+    echo "With a maximum of <n> (default 8) jobs running simultaneously"
     exit 1
 fi
 
 first_arg=$1
-if [ "$first_arg" = "-sub" ]; then
+if [ "$first_arg" = "--run-task" ]; then
+    # We're actually running the job
     # 1th arg will be out_dir
     out_dir=$2
     shift 2
     echo $out_dir
     echo $@
 else
+    # We're only scheduling the job
     # Get location of this very file---we'll need to call it recursively, and we'll need to know where to store output
     this_script=$(realpath $0)
     script_dir=$(dirname $this_script)
     out_dir=${script_dir}/slurm-output
     mkdir -p $out_dir
     echo "Output will be in ${out_dir}"
-    max_jobs=8
-    if [ $1 = "--max" ]; then
-        max_jobs=$2
-        shift 2
-    fi
-    echo "Using max jobs = ${max_jobs}"
-    if [ $max_jobs -eq 8 ]; then
-        echo "To increase (or decrease this) use:"
-        echo "  bash schedule-array.sh --max <n> ..."
-    fi
+
+    # Differentiate args to sbatch vs the remainder of the command
+    sbatch_args=""
+    max_jobs=8 # Default
+    cpus_per_task=1 # Default
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --max=*)
+                max_jobs="${1#--max=}"
+                ;;
+            --output=*|--job-name=*)
+                echo "Note: ${1%%=*} is set by this script and will be ignored" >&2 ;;
+            --cpus-per-task=*)
+                # Overwrite default
+                cpus_per_task="${1#--cpus-per-task=}"
+                ;;
+            --)
+                # Done
+                shift
+                break
+                ;;
+            *)
+                # An arg to sbatch
+                sbatch_args="${sbatch_args} $1"
+                ;;
+        esac
+        shift
+    done
+    sbatch_args="${sbatch_args} --cpus-per-task=${cpus_per_task}"
+    echo "Args to sbatch: ${sbatch_args}"
+    echo "Max. jobs:  ${max_jobs}"
 fi
 
-# Parse arguments
+# Differentiate command to bash vs array 
 cmd=""
-args=""
+arr=""
 dd=0 # Double dash encountered yet?
 for arg in $@; do
     if [ $dd -eq 0 ]; then
@@ -56,7 +73,7 @@ for arg in $@; do
             cmd="$cmd $arg"
         fi
     else
-        args="$args $arg"
+        arr="$arr $arg"
     fi
 done
 
@@ -66,11 +83,11 @@ if [[ $dd -eq 0 ]]; then
     exit 1
 fi
 
-if [ "$first_arg" = "-sub" ]; then
+if [ "$first_arg" = "--run-task" ]; then
     # Run job
 
     # Get current value of array
-    arr=($args)
+    arr=($arr)
     arr_val=${arr[$SLURM_ARRAY_TASK_ID]}
     # Create name for log file
     log_name="${out_dir}/$(echo $cmd | sed 's/[^a-zA-Z0-9._-]/_/g')_${arr_val}_${SLURM_ARRAY_JOB_ID}_${SLURM_ARRAY_TASK_ID}.log"
@@ -83,17 +100,15 @@ if [ "$first_arg" = "-sub" ]; then
     bash $cmd $arr_val >> $log_name 2>&1
 else
     # Build index, then run job
-    arr_len=$(echo $args | wc -w)
+    arr_len=$(echo $arr | wc -w)
     max_idx=$((arr_len - 1))
     # Set name for job
-    cmd_len=$(echo $cmd | wc -w)
-    last_cmd_idx=$(($cmd_len - 1))
-    cmd_arr=($cmd)
-    last_cmd=${cmd_arr[$last_cmd_idx]}
-    job_name=$(basename $last_cmd)
+    job_name=""
+    for item in $cmd
+    do
+        job_name="${job_name}_$(basename ${item})"
+    done
     echo "Job name is $job_name"
-    sbatch --array=0-$max_idx%${max_jobs} \
-        --cpus-per-task=1 --mem=12G --output=/dev/null --job-name=$job_name \
-        $this_script -sub $out_dir $cmd -- $args
+    sbatch --array=0-$max_idx%${max_jobs} $sbatch_args --output=/dev/null --job-name=${job_name} $this_script --run-task $out_dir $cmd -- $arr
 fi
 
